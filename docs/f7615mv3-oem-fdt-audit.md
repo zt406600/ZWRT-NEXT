@@ -187,6 +187,19 @@ DTS 中已按上表补齐 `leds`（含 `led-phone`、`led-power` aliases）和 `
   `ipsec@8f800000` 2M、`se_ddr@91000000` 32M、`woe@93000000` 32M、
   `secmon@9ff70000` 576K 及 bmu/se-hash/idm，驱动从 DT 读取地址，属 ZWRT 自选布局。
 
+## 4.1 Stage-2 DTS 写权限调整（BootWeb 刷机准备）
+
+- `kernel`、`ubi`：去掉 `read-only`；`ubi` 增加 `compatible = "linux,ubi"`，
+  216 MiB 分区为裸 UBI（`rootfs`=SquashFS + `rootfs_data`=UBIFS），不是 JFFS2。
+- `u-boot`：去掉 `read-only`，用于从 ZWRT/SSH 安装/更新 BootWeb（写入空闲块
+  16..18 镜像、19 state、20..21 env@0x280000）；其代码块 0..15 仍由 BootWeb
+  写白名单与安装器保护，原厂 `others/parameter tags/wlan/usercfg/middle`
+  与尾部 `bbt_reserved` 1 MiB 保持只读。
+- `zte_f7615mv3.mk`：移除 Stage-1 的 `IMAGES :=` / `ARTIFACTS :=`，恢复输出
+  `squashfs-sysupgrade.bin`（USTAR tar：FIT kernel `config-1` + SquashFS root）
+  与 `initramfs.itb`。
+- 顺带修复 Linux 7.3.9 下 `package/kernel/r8152` 缺 `<linux/hex.h>` 的编译失败。
+
 ## 5. 待实机确认项（Stage-2 前）
 
 1. `zte_f7615mv3` 目前仍是 Stage-1（`IMAGES :=` 空，仅 `initramfs.itb`）；

@@ -16,14 +16,16 @@
  *                * 0x9ff70000..0xa0000000  secmon_reserved 576 KiB (EL3 patch=9ff70000)
  *  - Flash:    256 MiB SPI-NAND on &spifc (128 KiB eraseblock, 2048 B page,
  *              128 B OOB; OEM sample reports skyhigh HYF2GQ4UTACAE):
- *                0x00000000..0x00300000  u-boot          3 MiB (RO, 133s SPL/U-Boot + env @ 0x280000)
+ *                0x00000000..0x00300000  u-boot          3 MiB (133s SPL/U-Boot + env @ 0x280000;
+ *                                                partition writable for BootWeb blocks 16..22)
+
  *                0x00300000..0x00500000  others          2 MiB (RO)
  *                0x00500000..0x00700000  parameter tags  2 MiB (RO, TAGH0201 + bob_GN28L96_gpon.bin)
  *                0x00700000..0x00900000  wlan            2 MiB (RO, 196608 B MT7916 caldata + backup paramtag)
  *                0x00900000..0x01100000  usercfg         8 MiB (RO, backup bob_GN28L96_gpon.bin)
  *                0x01100000..0x01700000  middle          6 MiB (RO, exact OEM partition label)
- *                0x01700000..0x02700000  kernel         16 MiB (RO during Stage-1 initramfs testing)
- *                0x02700000..0x0ff00000  ubi           216 MiB (RO during Stage-1 initramfs testing)
+ *                0x01700000..0x02700000  kernel         16 MiB (writable raw FIT)
+ *                0x02700000..0x0ff00000  ubi           216 MiB (writable UBI: rootfs squashfs + rootfs_data UBIFS)
  *                0x0ff00000..0x10000000  bbt_reserved    1 MiB (RO, SPI-NAND tail BBT safety guard)
  *  - Ethernet: 1x 2.5GbE at MDIO0 PHY 1 -> XMAC0/XPCS0 (lan1): Realtek
  *              RTL8226B (C45, OEM rlt8226b.ko .data+0x0 = 0, .data+0x4 = 1;
@@ -368,10 +370,15 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
+			/*
+			 * Writable so BootWeb can be installed/updated from Linux
+			 * (blocks 16..18 image, 19 state, 20..21 env @0x280000).
+			 * U-Boot code blocks 0..15 are never written by the BootWeb
+			 * installer or the bare-metal write whitelist.
+			 */
 			partition@0 {
 				label = "u-boot";
 				reg = <0x00000000 0x00300000>;
-				read-only;
 			};
 
 			partition@300000 {
@@ -405,32 +412,33 @@
 			};
 
 			/*
-			 * ZWRT standard 256 MiB 133s retention layout: preserves
-			 * all 23 MiB OEM factory/boot/BOSA/WLAN calibration
-			 * partitions (0x00000000..0x01700000) and the trailing
-			 * 1 MiB SPI-NAND BBT region (0x0ff00000..0x10000000)
-			 * read-only, reclaiming OEM kernel1 (40M) + kernel2 (40M)
-			 * + osgi1 (50M) + osgi2 (50M) + plugin_data (53M) minus
-			 * 1 MiB BBT guard = 232 MiB (0x01700000..0x0ff00000):
-			 *  - kernel (16 MiB  @ 0x01700000): bare FIT (.itb)
-			 *  - ubi    (216 MiB @ 0x02700000): dynamic ubi0:rootfs + ubi0:rootfs_data
+			 * ZWRT standard 256 MiB 133s retention layout: keeps the
+			 * OEM factory/BOSA/WLAN calibration partitions (others/
+			 * parameter tags/wlan/usercfg/middle, 0x00300000..0x01700000)
+			 * and the trailing 1 MiB SPI-NAND BBT region
+			 * (0x0ff00000..0x10000000) read-only, reclaiming OEM kernel1
+			 * (40M) + kernel2 (40M) + osgi1 (50M) + osgi2 (50M) +
+			 * plugin_data (53M) minus 1 MiB BBT guard = 232 MiB
+			 * (0x01700000..0x0ff00000):
+			 *  - kernel (16 MiB  @ 0x01700000): bare FIT, writable
+			 *  - ubi    (216 MiB @ 0x02700000): raw UBI with dynamic
+			 *    rootfs (SquashFS) + rootfs_data (UBIFS) volumes,
+			 *    writable and auto-attached via linux,ubi
 			 *
-			 * Stage-1 RAM testing safety: kernel and ubi remain
-			 * read-only (and linux,ubi auto-attach is deferred,
-			 * paired with IMAGES := in zte_f7615mv3.mk) until
-			 * HYF2GQ4UTACAE SPI-NAND ID/OOB probing and 133s U-Boot
-			 * bootm/recovery are confirmed on live hardware.
+			 * Stage-2: u-boot partition is writable only for BootWeb
+			 * installation/state/env; kernel/ubi are writable for
+			 * sysupgrade and bootweb; OEM others..middle and bbt_reserved
+			 * stay read-only.
 			 */
 			partition@1700000 {
 				label = "kernel";
 				reg = <0x01700000 0x01000000>;
-				read-only;
 			};
 
 			partition@2700000 {
+				compatible = "linux,ubi";
 				label = "ubi";
 				reg = <0x02700000 0x0d800000>;
-				read-only;
 			};
 
 			partition@ff00000 {
