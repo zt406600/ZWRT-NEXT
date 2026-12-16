@@ -14,11 +14,12 @@ Signed-off-by: David Bauer <mail@david-bauer.net>
 
 --- a/r8152.c
 +++ b/r8152.c
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,8 @@
  #include <linux/ethtool.h>
  #include <linux/phy.h>
  #include <linux/usb.h>
 +#include <linux/of.h>
++#include <linux/hex.h>
  #include <linux/crc32.h>
  #include <linux/if_vlan.h>
  #include <linux/uaccess.h>
