@@ -47,22 +47,35 @@
  *  - Unadapted / pending live verification:
  *              * VoIP POTS SLIC (ssp0 rohm,dh2228fv + tdm0): no open-source
  *                driver in ZWRT; omitted cleanly.
- *              * Front-panel LEDs / buttons: OEM encrypted kernel holds the
- *                vid=29 GpioInfoTbl. Candidate LAN1..LAN4 LEDs (gpio4.2..gpio4.5,
- *                active-low, homologous with F7615UV3b & bspdriver.ko:mux_config_lanled)
- *                are declared pending visual verification; Power / PON / LOS /
- *                WLAN / WPS LEDs and reset/LED buttons remain omitted until
- *                probed on live hardware.
+ *              * Front-panel LEDs / buttons: recovered from the live OEM
+ *                bspdriver.ko GPIO table (current_board->GpioInfo/command
+ *                table, 179 entries at 0xffffffc010b9a6b8 on OEM vid=29):
+ *                  keys: KEY_RESTORE = gpio0.0, WLAN_SW = gpio1.14
+ *                        (both idle-high / active-low, confirmed by reading
+ *                        OEM GPIO input registers: bank0=0xf1 bit0=1,
+ *                        bank1 bit14=1)
+ *                  LEDs: LED_POWER = gpio0.1, LED_WLAN = gpio0.2,
+ *                        LED_LOS = gpio0.5, LED_USB = gpio0.6,
+ *                        LED_USB2 = gpio0.13, LED_PHONE1 = gpio0.4,
+ *                        LED_PON = gpio1.7, LED_WPS_G = gpio1.13,
+ *                        LED_2.5GPHY = gpio4.2, LED_LAN2..4 = gpio4.3..4.5
+ *                        (all active-low, matching OEM table default levels)
+ *                Pin assignment is OEM-verified; individual lamp-to-silk
+ *                toggle is still worth a quick visual check.
  *              * Critical GPIO / pinctrl exclusions (do NOT export/drive via
- *                sysfs when probing LEDs): gpio0.8 (520, 2.5G PHY reset),
- *                gpio0.9/0.10 (521/522, pon_i2c SCL/SDA), gpio0.14 (526,
- *                p0-13 CPU PWM), gpio1.15 (543, p2-2 pon_ben), gpio2.2 (546,
- *                BOSA txp), gpio2.7/2.8 (551/552, mdio0_pins), gpio3.14/3.15
- *                (574/575, pcie0-pins — NOT led-pon!), gpio4.0/4.1 (576/577,
- *                pcie1-pins), and spifc flash pins (p3-9..12, p4-0..1).
+ *                sysfs when probing LEDs): gpio0.0 (KEY_RESTORE), gpio0.8
+ *                (WIFI_1V power rail), gpio0.9/0.10 (521/522, pon_i2c SCL/SDA),
+ *                gpio0.14 (526, p0-13 CPU PWM), gpio1.0 (PHY_RST: 2.5G PHY
+ *                active-low reset, driven by OEM rlt8226b -> bsp_xgphy_reset),
+ *                gpio1.14 (WLAN_SW/WPS key), gpio1.15 (543, p2-2 pon_ben),
+ *                gpio2.2 (546, BOSA txp), gpio2.7/2.8 (551/552, mdio0_pins),
+ *                gpio3.14/3.15 (574/575, pcie0-pins — NOT led-pon!), gpio4.0/4.1
+ *                (576/577, pcie1-pins), and spifc flash pins (p3-9..12, p4-0..1).
  */
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include "zx279133-xgpon-onu.dtsi"
 
@@ -70,47 +83,148 @@
 	model = "ZTE ZXHN F7615MV3";
 	compatible = "zte,f7615mv3", "zte,zxhn-f7615mv3", "zte,zx279133";
 
-	/*
-	 * Candidate front-panel Ethernet socket LEDs (homologous with sibling
-	 * F7615UV3b and OEM bspdriver.ko:mux_config_lanled on bank 4
-	 * gpio4.2..gpio4.5, active-low; verify visually on F7615MV3).
-	 * Auto-bound to lan1..lan4 by /etc/board.d/01_leds.
-	 * Note: gpio3.14/3.15 belong to &pcie0 on this Wi-Fi 6 board and must
-	 * NOT be used for led-pon.
-	 */
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	/* Front-panel LEDs recovered from the live OEM bspdriver GPIO table
+	 * (vid=29 GpioInfo/command table; names are the OEM names):
+	 *   LED_2.5GPHY=gpio4.2, LED_LAN2..4=gpio4.3..4.5, LED_WLAN=gpio0.2,
+	 *   LED_PON=gpio1.7, LED_LOS=gpio0.5, LED_POWER=gpio0.1,
+	 *   LED_WPS_G=gpio1.13, LED_USB=gpio0.6, LED_USB2=gpio0.13,
+	 *   LED_PHONE1=gpio0.4 -- all active-low (OEM table default level 0 for
+	 * the power lamp, 1 for the rest). zte-pond matches led-pon/led-los by
+	 * node name; green:wps is matched by zte-meshd via *wps*.
+	 * Front-panel silk (verified from hardware photo, 12 lamps):
+	 *   电源 注册 光信号 电话 1 2 3 4 无线 WPS USB-1 USB-2
+	 * Photo also confirms the live OEM state: 电源 + 无线 + "4" lit green. */
 	leds {
 		compatible = "gpio-leds";
 
+		/* OEM LED_2.5GPHY, front-panel silk "1" (2.5G port = lan1) */
 		led-lan1 {
-			/* Candidate: verify visually on F7615MV3 */
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan1";
 			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 
+		/* silk "2" */
 		led-lan2 {
-			/* Candidate: verify visually on F7615MV3 */
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan2";
 			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 
+		/* silk "3" */
 		led-lan3 {
-			/* Candidate: verify visually on F7615MV3 */
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan3";
 			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 
+		/* silk "4" */
 		led-lan4 {
-			/* Candidate: verify visually on F7615MV3 */
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan4";
 			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
 			default-state = "off";
+		};
+
+		/* silk "WPS" */
+		led-wps {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* silk "电源" */
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		/* silk "注册" (PON registered, driven by zte-pond) */
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* silk "光信号" (LOS, driven by zte-pond) */
+		led-los {
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* silk "无线" */
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0tpt";
+			default-state = "off";
+		};
+
+		/* silk "USB-1" */
+		led-usb {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>;
+			default-state = "off";
+		};
+
+		/* silk "USB-2" */
+		led-usb2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "usb2";
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb3_port1>;
+			default-state = "off";
+		};
+
+		/* silk "电话" */
+		led-phone {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	/* Two front-panel buttons from the live OEM bspdriver GPIO table:
+	 * KEY_RESTORE = gpio0.0 (global 0), WLAN_SW = gpio1.14 (global 30).
+	 * Both are idle-high / active-low (read back from OEM GPIO input
+	 * registers: bank0=0xf1 bit0=1, bank1=0x6483 bit14=1). */
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
 		};
 	};
 
@@ -168,7 +282,8 @@
  * (14f04000.i2c okay, 14f03000.i2c disabled) bind optical BOSA management to
  * SoC I2C1 pads p0-8 (gpio0.9 = SCL) / p0-9 (gpio0.10 = SDA). Overriding
  * &pon_i2c keeps the i2c0 / i2c-pon bus name auto-discovered by
- * zte_find_pon_i2c_bus() while freeing gpio0.8 for the 2.5G PHY reset line.
+ * zte_find_pon_i2c_bus() and keeps p0-7 (gpio0.8, OEM WIFI_1V power enable)
+ * out of the optical bus. The 2.5G PHY reset is gpio1.0, see &mdio0 below.
  */
 &pon_i2c {
 	scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
@@ -185,13 +300,14 @@
 
 	/*
 	 * 2.5GbE PHY at MDIO0 address 1 (OEM rlt8226b.ko .data+0x0=0, +0x4=1).
-	 * Bus-level active-low hardware reset on gpio0.8 (p0-7) is homologous
-	 * with sibling I2C1 ZTE boards (F7615UV3b / F7005MV3 / F7015UV3b);
-	 * verify cold-boot probe on F7615MV3. Realtek RTL8226B/RTL8221B probes
-	 * natively via Clause 45; alternate ZTE ZX279051 BOM batches are
+	 * Hardware reset is gpio1.0 (global 16), not gpio0.8: the OEM command
+	 * table names entry 0x31/49 "PHY_RST" and maps it to gpio16, and
+	 * rlt8226b.ko -> bspdriver bsp_xgphy_reset() toggles it via do_cmd_set
+	 * (active-low: reset=0 -> gpio value 0, idle=1). gpio0.8 is actually
+	 * OEM WIFI_1V power-enable. Alternate BOMs (RTL8221B/ZX279051) are
 	 * auto-detected by the C45 fallback in phy_device.c.
 	 */
-	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 
@@ -330,7 +446,16 @@
 	status = "okay";
 };
 
+/*
+ * PCIe link speed from the OEM FDT (pcie@15200000 target-speed = <2>,
+ * pcie@15202000 target-speed = <1>), confirmed by the live OEM system:
+ * domain 0 (MT7916 14c3:790a) links at 5 GT/s (Gen2), domain 1 (14c3:7906)
+ * at 2.5 GT/s (Gen1).  Replace the shared dtsi max-link-speed=<2> so the
+ * zx279133-pcie driver's target-speed fallback programs 2 / 1 respectively.
+ */
 &pcie0 {
+	/delete-property/ max-link-speed;
+	target-speed = <2>;
 	status = "okay";
 };
 
@@ -339,6 +464,8 @@
 };
 
 &pcie1 {
+	/delete-property/ max-link-speed;
+	target-speed = <1>;
 	status = "okay";
 };
 
