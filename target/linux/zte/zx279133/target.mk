@@ -36,15 +36,12 @@ DEFAULT_PACKAGES += \
 	kmod-ipip \
 	kmod-gre \
 	kmod-gre6 \
-	kmod-wireguard \
 	kmod-vxlan \
 	ds-lite \
 	6in4 \
 	6rd \
 	gre \
-	wireguard-tools \
 	luci-proto-ipv6 \
-	luci-proto-wireguard \
 	luci-proto-gre \
 	ethtool \
 	kmod-inet-diag \
