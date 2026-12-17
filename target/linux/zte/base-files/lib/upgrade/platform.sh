@@ -704,6 +704,127 @@ zte_tar_root_is_ubi() {
 	[ "$rmagic" = "55424923" ]
 }
 
+# Verify that a SquashFS rootfs payload fits in the usable UBI space of the
+# shared "ubi" MTD partition, after accounting for UBI's bad-PEB reserve and
+# internal PEBs, while leaving at least one LEB for rootfs_data.
+zte_ubi_check_rootfs_capacity() {
+	local mtd_idx="$1" rsz="$2"
+	local dev total_peb rsvd_peb leb_size usable_lebs needed
+	local part_sz erasesz max_sz
+
+	for dev in /sys/class/ubi/ubi*; do
+		[ -r "$dev/mtd_num" ] || continue
+		[ "$(cat "$dev/mtd_num" 2>/dev/null)" = "$mtd_idx" ] || continue
+		[ -r "$dev/total_eraseblocks" ] && [ -r "$dev/eraseblock_size" ] || continue
+
+		total_peb="$(cat "$dev/total_eraseblocks" 2>/dev/null)"
+		rsvd_peb="$(cat "$dev/reserved_for_bad" 2>/dev/null)"
+		leb_size="$(cat "$dev/eraseblock_size" 2>/dev/null)"
+		case "$total_peb:$rsvd_peb:$leb_size" in
+			''|*[!0-9:]*) continue ;;
+		esac
+		[ -n "$rsvd_peb" ] || rsvd_peb=$((total_peb * 20 / 1024))
+		[ "$leb_size" -gt 0 ] || continue
+		usable_lebs=$((total_peb - rsvd_peb - 4))
+		[ "$usable_lebs" -ge 2 ] || continue
+		needed=$(( (rsz + leb_size - 1) / leb_size ))
+		if [ "$needed" -le $((usable_lebs - 1)) ]; then
+			return 0
+		fi
+		v "rootfs image needs $needed UBI LEBs (${leb_size} bytes each), only $((usable_lebs - 1)) usable after UBI reserves"
+		return 1
+	done
+
+	# Fallback when UBI is not attached yet: reserve 5% + one PEB for
+	# bad-block/UBI overhead and rootfs_data.
+	[ -r "/sys/class/mtd/mtd${mtd_idx}/size" ] || return 0
+	part_sz="$(cat "/sys/class/mtd/mtd${mtd_idx}/size" 2>/dev/null)"
+	erasesz="$(cat "/sys/class/mtd/mtd${mtd_idx}/erasesize" 2>/dev/null)"
+	case "$part_sz:$erasesz" in
+		''|*[!0-9:]*) return 0 ;;
+	esac
+	[ -n "$erasesz" ] && [ "$erasesz" -gt 0 ] || return 0
+	max_sz=$((part_sz - (part_sz / 20) - erasesz))
+	if [ "$rsz" -le "$max_sz" ]; then
+		return 0
+	fi
+	v "rootfs image ($rsz bytes) exceeds usable ubi capacity (${max_sz} bytes)"
+	return 1
+}
+
+# Check a standard sysupgrade-tar for a raw "kernel" MTD + shared "ubi"
+# partition layout (F7615MV3/F7615MV30/F7005MV3 etc).  Enforce the board
+# directory and CONTROL board name via nand_do_platform_check(), then
+# additionally validate the FIT/SquashFS payloads and partition capacity.
+zte_kernel_ubi_check_image() {
+	local img="$1" cmd board board_dir control
+	local kmtd umtd kmagic rmagic ksz rsz kpart_sz
+
+	[ -f "$img" ] || { v "firmware file not found"; return 1; }
+	kmtd="$(find_mtd_index kernel)"
+	umtd="$(find_mtd_index ubi)"
+	[ -n "$kmtd" ] && [ -n "$umtd" ] || {
+		v "kernel or ubi MTD partition not found"
+		return 1
+	}
+	if ! zte_mtd_is_writeable "$kmtd" || ! zte_mtd_is_writeable "$umtd"; then
+		v "flash upgrade disabled: target MTD partition is read-only"
+		return 1
+	fi
+
+	board="$(zte_board_name)"
+	nand_do_platform_check "$board" "$img" || return 1
+	cmd="$(identify_if_gzip "$img")cat"
+	board_dir="sysupgrade-${board//,/_}"
+	if ! $cmd < "$img" 2>/dev/null | tar tf - 2>/dev/null | grep -qx "$board_dir/"; then
+		board_dir="sysupgrade-${board//_/,}"
+	fi
+	if ! $cmd < "$img" 2>/dev/null | tar tf - 2>/dev/null | grep -qx "$board_dir/"; then
+		v "sysupgrade tar is missing expected sysupgrade board directory for $board"
+		return 1
+	fi
+	control="$( $cmd < "$img" 2>/dev/null | tar xOf - "$board_dir/CONTROL" 2>/dev/null )"
+	case "$control" in
+		"BOARD=${board//,/_}"|"BOARD=${board//_/,}") ;;
+		*)
+			v "unexpected CONTROL board in $board_dir/CONTROL"
+			return 1
+			;;
+	esac
+
+	kmagic="$($cmd < "$img" | tar xOf - "$board_dir/kernel" 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')"
+	[ "$kmagic" = "d00dfeed" ] || {
+		v "invalid FIT magic in $board_dir/kernel (${kmagic:-missing})"
+		return 1
+	}
+	ksz="$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
+	[ -n "$ksz" ] && [ "$((ksz))" -ge 4096 ] || {
+		v "missing or truncated $board_dir/kernel"
+		return 1
+	}
+	if [ -r "/sys/class/mtd/mtd${kmtd}/size" ]; then
+		kpart_sz="$(cat "/sys/class/mtd/mtd${kmtd}/size" 2>/dev/null)"
+		[ -z "$kpart_sz" ] || [ "$((ksz))" -le "$((kpart_sz))" ] || {
+			v "kernel FIT ($ksz bytes) exceeds kernel partition ($kpart_sz bytes)"
+			return 1
+		}
+	fi
+
+	rmagic="$($cmd < "$img" | tar xOf - "$board_dir/root" 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')"
+	[ "$rmagic" = "68737173" ] || {
+		v "invalid SquashFS magic in $board_dir/root (${rmagic:-missing}; expected hsqs)"
+		return 1
+	}
+	rsz="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
+	[ -n "$rsz" ] && [ "$((rsz))" -ge 4096 ] || {
+		v "missing or truncated $board_dir/root"
+		return 1
+	}
+	zte_ubi_check_rootfs_capacity "$umtd" "$rsz" || return 1
+
+	return 0
+}
+
 zte_shared_ubi_prepare_overlay() {
 	local ubidev="$1"
 	local ubivol mnt=/tmp/zte_overlay
@@ -1108,9 +1229,7 @@ platform_check_image() {
 				if zte_tar_root_is_ubi "$1"; then
 					zte_dual_ubi_check_image "$1"
 				else
-					CI_KERNPART="kernel"
-					CI_UBIPART="ubi"
-					nand_do_platform_check "$(zte_board_name)" "$1"
+					zte_kernel_ubi_check_image "$1"
 				fi
 			elif [ -n "$(find_mtd_index kernel)" ] && [ -n "$rfs" ] && [ -n "$rdata" ]; then
 				k="$(find_mtd_index kernel)"
