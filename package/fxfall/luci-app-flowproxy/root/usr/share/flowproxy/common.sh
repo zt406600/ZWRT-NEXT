@@ -670,6 +670,8 @@ write_health_status() {
 
 compute_adblock_sig() {
 	{
+		printf 'urls=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_urls" || true)"
+		printf 'resp=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_response" || true)"
 		printf 'allow=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_whitelist" || true)"
 		printf 'block=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_custom_domains" || true)"
 		ls -ln /tmp/flowproxy/adblock-src/src_*.txt 2>/dev/null | awk '{print $5, $6, $7, $8, $9}'
