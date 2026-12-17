@@ -708,20 +708,27 @@ return view.extend({
 			]);
 		});
 
+		var isEnabled = !!dash.enabled;
 		var isAgentRole = (dash.role === 'agent');
 		return E('div', { 'class': 'zmesh-root' }, [
+			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止）。如需管理节点，请前往「快速设置」勾选「启用 Mesh」总开关并保存。'),
+				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zte-mesh/quick') }, '前往开启 Mesh')
+			]) : '',
 			E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, '节点管理'),
 						E('div', { 'class': 'zmesh-sub' }, '管理主路由及已接入的 Mesh 子节点，支持网口状态查看、独立信号调节、面板指示灯控制与远程重启')
 					]),
-					!isAgentRole ? E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+					(isEnabled && !isAgentRole && cards.length) ? E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 						E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-sm', 'click': function() { self.sendNodeCmd(null, 'all_leds_on', '全部节点开灯', container); } }, '全部开灯'),
 						E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-sm', 'click': function() { self.sendNodeCmd(null, 'all_leds_off', '全部节点关灯', container); } }, '全部关灯')
 					]) : ''
 				]),
-				E('div', { 'class': 'zmesh-node-grid' }, cards)
+				!isEnabled ? E('div', { 'class': 'zmesh-sub', 'style': 'padding:8px 0;' }, 'Mesh 服务未启动，暂无节点信息。') :
+					(cards.length ? E('div', { 'class': 'zmesh-node-grid' }, cards) :
+						E('div', { 'class': 'zmesh-sub', 'style': 'padding:8px 0;' }, '正在等待节点状态上报，请稍后刷新。'))
 			])
 		]);
 	},

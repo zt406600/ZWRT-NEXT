@@ -79,6 +79,19 @@ write_list_status() {
 	mv -f "${status_file}.next" "$status_file"
 }
 
+_FP_CURL_HTTP=""
+curl_supports_http() {
+	if [ -z "$_FP_CURL_HTTP" ]; then
+		if command -v curl >/dev/null 2>&1 &&
+		   curl -V 2>/dev/null | grep -qiE '^Protocols:.*( |^)https( |$)'; then
+			_FP_CURL_HTTP=1
+		else
+			_FP_CURL_HTTP=0
+		fi
+	fi
+	[ "$_FP_CURL_HTTP" = "1" ]
+}
+
 download_url_to() {
 	local raw_url="$1" out="$2" max_bytes="${3:-8388608}"
 	local url
@@ -87,12 +100,20 @@ download_url_to() {
 		http://*|https://*) ;;
 		*) return 1 ;;
 	esac
-	if command -v curl >/dev/null 2>&1; then
+	if curl_supports_http; then
 		curl --noproxy '*' --proto '=http,https' --location --max-redirs 4 \
 			--fail --silent --show-error --connect-timeout 10 --max-time 50 \
 			--max-filesize "$max_bytes" "$url" -o "$out"
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 30 -O "$out" "$url" || return 1
+		local sz
+		sz=$(wc -c < "$out" 2>/dev/null | tr -d ' ')
+		[ -n "$sz" ] && [ "$sz" -le "$max_bytes" ] || { rm -f "$out"; return 1; }
 	else
-		wget -q -O "$out" "$url" --timeout=30 --no-check-certificate
+		wget -q -O "$out" "$url" --timeout=30 --no-check-certificate || return 1
+		local sz
+		sz=$(wc -c < "$out" 2>/dev/null | tr -d ' ')
+		[ -n "$sz" ] && [ "$sz" -le "$max_bytes" ] || { rm -f "$out"; return 1; }
 	fi
 }
 
