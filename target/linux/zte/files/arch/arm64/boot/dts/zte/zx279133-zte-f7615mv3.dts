@@ -303,8 +303,10 @@
 	 * table names entry 0x31/49 "PHY_RST" and maps it to gpio16, and
 	 * rlt8226b.ko -> bspdriver bsp_xgphy_reset() toggles it via do_cmd_set
 	 * (active-low: reset=0 -> gpio value 0, idle=1). gpio0.8 is actually
-	 * OEM WIFI_1V power-enable. Alternate BOMs (RTL8221B/ZX279051) are
-	 * auto-detected by the C45 fallback in phy_device.c.
+	 * OEM WIFI_1V power-enable. Hardware-verified on F7615MV3 (Realtek
+	 * RTL8221B-VB-CG probes natively via Clause 45; alternate BOMs
+	 * RTL8221B/ZX279051 are auto-detected by the C45 fallback in
+	 * phy_device.c).
 	 */
 	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;

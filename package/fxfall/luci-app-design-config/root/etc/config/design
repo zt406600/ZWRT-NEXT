@@ -1,4 +1,0 @@
-config global
-	option mode 'normal'
-	option navbar 'display'
-	option navbar_proxy 'shadowsocksr'
