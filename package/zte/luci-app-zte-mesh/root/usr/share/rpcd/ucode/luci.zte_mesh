@@ -156,10 +156,13 @@ const methods = {
 			let online_nodes = 0;
 			let need_re_pair_count = 0;
 			for (let n in nodes) {
-				if (n.role == 'controller' || n.role == 'master' || n.online !== false)
+				const is_node_online = (n.role == 'controller' || n.role == 'master' || n.online !== false);
+				if (is_node_online)
 					online_nodes++;
 				if (n.need_re_pair === true)
 					need_re_pair_count++;
+				if (!is_node_online)
+					continue;
 				for (let c in (n.clients || [])) {
 					total_clients++;
 					if (c.conn_type == 'wired' || c.conn_type == 'lan')
@@ -927,7 +930,7 @@ const methods = {
 			if (!mac)
 				return { ok: false, error: '终端 MAC 地址无效' };
 			const act = '' + (p.action ?? '');
-			if (!(act in [ 'kick', 'ban', 'unban', 'steer', 'set_alias' ]))
+			if (!(act in [ 'kick', 'ban', 'unban', 'steer', 'set_alias', 'set_pin' ]))
 				return { ok: false, error: '不支持的终端操作' };
 			return bus_call('zte.mesh', 'client_action', {
 				mac: mac,
@@ -936,6 +939,7 @@ const methods = {
 				cur_bssid: normalize_unicast_mac(p.cur_bssid) || '',
 				target_bssid: normalize_unicast_mac(p.target_bssid) || '',
 				target_node_id: lc(replace('' + (p.target_node_id ?? ''), /[^0-9a-zA-Z_-]/g, '')),
+				pinned_band: lc(trim('' + (p.pinned_band ?? ''))),
 				channel: +(p.channel || 0),
 				ban_sec: +(p.ban_sec || 60),
 				alias: clean_text(p.alias, 48)
