@@ -45,6 +45,7 @@ DEFAULT_PACKAGES += \
 	luci-proto-gre \
 	ethtool \
 	kmod-inet-diag \
+	kmod-tcp-bbr \
 	kmod-ipsec \
 	kmod-ipsec4 \
 	kmod-ipsec6 \
