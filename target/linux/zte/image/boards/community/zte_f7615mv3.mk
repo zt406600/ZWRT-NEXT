@@ -23,6 +23,9 @@
 # wlan/usercfg/middle and trailing 1 MiB bbt_reserved read-only, while
 # u-boot (BootWeb state/env blocks), kernel and ubi are writable; the 216 MiB
 # ubi partition carries the dynamic rootfs + rootfs_data UBI volumes (not JFFS2).
+#
+# Persistent nand-ubi layout (inherits Device/zte-xgpon-onu-nand-ubi to emit
+# both initramfs.itb and squashfs-sysupgrade.bin; see docs/ttl-flash-f7615mv3.md).
 
 define Device/zte_f7615mv3
   $(Device/zte-xgpon-onu-nand-ubi)
