@@ -137,6 +137,14 @@ struct zmeshd_state {
 	char                       default_pass[65];
 	bool                       cli_psk_set;
 	bool                       cli_ubus_pass_set;
+	bool                       wps_gate;
+	char                       trusted_ports[8][16];
+	size_t                     trusted_port_count;
+	uint8_t                    enrolled[ZMESH_MAX_NODES][6];
+	size_t                     enrolled_count;
+	char                       enroll_path[160];
+	uint8_t                    wsc_deny_macs[4][6];
+	uint64_t                   wsc_deny_ts[4];
 	struct zmesh_cred_entry    creds[ZMESH_MAX_NODES];
 	struct zmesh_unbind_entry  unbound[ZMESH_MAX_NODES];
 	uint64_t                   last_ip_refresh_ms;
@@ -448,6 +456,37 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		st->roam_cfg.roam_force = bv;
 	if (json_get_bool(buf, "fast_roam_offload", &bv))
 		st->roam_cfg.fast_roam_offload = bv;
+	if (json_get_bool(buf, "wps_gate_1905", &bv))
+		st->wps_gate = bv;
+	{
+		const char *tp = strstr(buf, "\"trusted_ports\"");
+		if (tp) {
+			const char *lb = strchr(tp + 15, '[');
+			const char *rb = lb ? strchr(lb, ']') : NULL;
+			st->trusted_port_count = 0U;
+			if (lb && rb) {
+				const char *q = lb + 1;
+				while (q < rb && st->trusted_port_count < 8U) {
+					const char *qs = strchr(q, '"');
+					const char *qe;
+					size_t len;
+					if (!qs || qs >= rb)
+						break;
+					qs++;
+					qe = strchr(qs, '"');
+					if (!qe || qe >= rb)
+						break;
+					len = (size_t)(qe - qs);
+					if (len > 0U && len < sizeof(st->trusted_ports[0])) {
+						memcpy(st->trusted_ports[st->trusted_port_count], qs, len);
+						st->trusted_ports[st->trusted_port_count][len] = '\0';
+						st->trusted_port_count++;
+					}
+					q = qe + 1;
+				}
+			}
+		}
+	}
 
 	st->dp.fast_offload = st->roam_cfg.fast_roam_offload;
 	zmesh_wipe_secret(s, sizeof(s));
@@ -3050,6 +3089,280 @@ static void send_periodic_discovery(struct zmeshd_state *st)
 }
 
 #ifndef ZMESH_NO_WSC
+static bool enrolled_has(const struct zmeshd_state *st, const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!st || !mac || zmesh_mac_is_zero(mac))
+		return false;
+	for (i = 0U; i < st->enrolled_count; ++i) {
+		if (memcmp(st->enrolled[i], mac, 6U) == 0)
+			return true;
+	}
+	return false;
+}
+
+ZMESH_NOINLINE
+static void enrolled_save(const struct zmeshd_state *st)
+{
+	char dir[160], tmp[180], line[24];
+	char *slash;
+	int fd;
+	size_t i;
+
+	if (!st || !st->enroll_path[0])
+		return;
+	(void)snprintf(dir, sizeof(dir), "%s", st->enroll_path);
+	slash = strrchr(dir, '/');
+	if (slash && slash != dir) {
+		*slash = '\0';
+		(void)mkdir(dir, 0700);
+	}
+	(void)snprintf(tmp, sizeof(tmp), "%.168s.tmp", st->enroll_path);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return;
+	for (i = 0U; i < st->enrolled_count; ++i) {
+		int n = snprintf(line, sizeof(line), "%02x:%02x:%02x:%02x:%02x:%02x\n",
+				 st->enrolled[i][0], st->enrolled[i][1], st->enrolled[i][2],
+				 st->enrolled[i][3], st->enrolled[i][4], st->enrolled[i][5]);
+		if (n > 0 && write(fd, line, (size_t)n) != (ssize_t)n) {
+			(void)close(fd);
+			(void)unlink(tmp);
+			return;
+		}
+	}
+	if (close(fd) != 0) {
+		(void)unlink(tmp);
+		return;
+	}
+	(void)rename(tmp, st->enroll_path);
+}
+
+ZMESH_NOINLINE
+static __attribute__((unused)) void enrolled_load(struct zmeshd_state *st)
+{
+	FILE *fp;
+	char line[64];
+
+	if (!st || !st->enroll_path[0])
+		return;
+	fp = fopen(st->enroll_path, "r");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp) && st->enrolled_count < ZMESH_MAX_NODES) {
+		uint8_t mac[6];
+		char *nl = strpbrk(line, "\r\n");
+		if (nl)
+			*nl = '\0';
+		if (zmesh_parse_mac(line, mac) && !zmesh_mac_is_zero(mac) &&
+		    !enrolled_has(st, mac)) {
+			memcpy(st->enrolled[st->enrolled_count++], mac, 6U);
+		}
+	}
+	fclose(fp);
+}
+
+ZMESH_NOINLINE
+static void enrolled_add(struct zmeshd_state *st, const uint8_t mac[6])
+{
+	if (!st || !mac || zmesh_mac_is_zero(mac) || enrolled_has(st, mac))
+		return;
+	if (st->enrolled_count >= ZMESH_MAX_NODES)
+		return;
+	memcpy(st->enrolled[st->enrolled_count++], mac, 6U);
+	enrolled_save(st);
+}
+
+ZMESH_NOINLINE
+static void enrolled_remove(struct zmeshd_state *st, const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!st || !mac)
+		return;
+	for (i = 0U; i < st->enrolled_count; ++i) {
+		if (memcmp(st->enrolled[i], mac, 6U) == 0) {
+			if (i + 1U < st->enrolled_count) {
+				memmove(st->enrolled[i], st->enrolled[i + 1U],
+					(st->enrolled_count - i - 1U) * 6U);
+			}
+			st->enrolled_count--;
+			enrolled_save(st);
+			return;
+		}
+	}
+}
+
+static bool wsc_is_trusted_port(const struct zmeshd_state *st, const char *ifname)
+{
+	size_t i;
+
+	if (!st || !ifname || !ifname[0])
+		return false;
+	for (i = 0U; i < st->trusted_port_count; ++i) {
+		if (strcmp(st->trusted_ports[i], ifname) == 0)
+			return true;
+	}
+	return false;
+}
+
+ZMESH_NOINLINE
+static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
+				   char *port_out, size_t port_sz)
+{
+	const char *sys_root = getenv("ZMESH_SYSFS_ROOT");
+	char path[256], buf[32];
+	unsigned long max_age_cs = 30000UL;
+	uint16_t found_port = 0U;
+	bool found = false;
+	FILE *fp;
+	DIR *dir;
+	struct dirent *de;
+
+	if (!bridge || !bridge[0] || !mac || !port_out || port_sz < 2U)
+		return false;
+	if (!sys_root)
+		sys_root = "";
+	port_out[0] = '\0';
+
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/bridge/ageing_time",
+		       sys_root, bridge);
+	fp = fopen(path, "r");
+	if (fp) {
+		if (fgets(buf, sizeof(buf), fp)) {
+			unsigned long v = strtoul(buf, NULL, 10);
+			if (v > 0UL)
+				max_age_cs = v;
+		}
+		fclose(fp);
+	}
+
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/brforward",
+		       sys_root, bridge);
+	fp = fopen(path, "rb");
+	if (!fp)
+		return false;
+	for (;;) {
+		uint8_t rec[16];
+		uint32_t age_cs = 0U;
+		if (fread(rec, 1U, sizeof(rec), fp) != sizeof(rec))
+			break;
+		if (memcmp(rec, mac, 6U) != 0)
+			continue;
+		if (rec[7] != 0U) /* is_local */
+			continue;
+		memcpy(&age_cs, rec + 8, sizeof(age_cs));
+		if ((unsigned long)age_cs >= max_age_cs)
+			continue;
+		found_port = (uint16_t)rec[6] | (uint16_t)((uint16_t)rec[12] << 8);
+		found = (found_port > 0U);
+		if (found)
+			break;
+	}
+	fclose(fp);
+	if (!found)
+		return false;
+
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/brif",
+		       sys_root, bridge);
+	dir = opendir(path);
+	if (!dir)
+		return false;
+	while ((de = readdir(dir)) != NULL) {
+		char ppath[320];
+		FILE *pfp;
+		unsigned long pno;
+
+		if (de->d_name[0] == '.')
+			continue;
+		(void)snprintf(ppath, sizeof(ppath), "%.240s/%.48s/port_no", path, de->d_name);
+		pfp = fopen(ppath, "r");
+		if (!pfp)
+			continue;
+		if (fgets(buf, sizeof(buf), pfp)) {
+			pno = strtoul(buf, NULL, 0);
+			if (pno == (unsigned long)found_port) {
+				(void)snprintf(port_out, port_sz, "%s", de->d_name);
+				fclose(pfp);
+				closedir(dir);
+				return true;
+			}
+		}
+		fclose(pfp);
+	}
+	closedir(dir);
+	return false;
+}
+
+ZMESH_NOINLINE
+static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
+			 const uint8_t enrollee_mac[6], const char **reason_out)
+{
+	const uint8_t *target = (enrollee_mac && !zmesh_mac_is_zero(enrollee_mac)) ?
+				enrollee_mac : src_mac;
+	uint64_t now = zmesh_mono_ms();
+	bool pairing_open = (st->pair_until_ms > 0ULL && now < st->pair_until_ms);
+	char port[32];
+	size_t i, slot = 0U;
+	uint64_t oldest_ts = UINT64_MAX;
+	bool should_log = true;
+
+	if (!st->wps_gate) {
+		if (reason_out)
+			*reason_out = "gate_off";
+		return true;
+	}
+	if (pairing_open) {
+		enrolled_add(st, target);
+		if (reason_out)
+			*reason_out = "pairing";
+		return true;
+	}
+	if (enrolled_has(st, target) || enrolled_has(st, src_mac)) {
+		if (reason_out)
+			*reason_out = "enrolled";
+		return true;
+	}
+	if (st->trusted_port_count > 0U &&
+	    wsc_bridge_port_of_mac(st->bridge, src_mac, port, sizeof(port)) &&
+	    wsc_is_trusted_port(st, port)) {
+		enrolled_add(st, target);
+		if (reason_out)
+			*reason_out = "trusted_port";
+		return true;
+	}
+
+	/* 4-slot per-MAC rate limiter (10s window) to avoid log flood */
+	for (i = 0U; i < 4U; ++i) {
+		if (st->wsc_deny_ts[i] != 0ULL &&
+		    memcmp(st->wsc_deny_macs[i], src_mac, 6U) == 0) {
+			if (now < st->wsc_deny_ts[i] + 10000ULL)
+				should_log = false;
+			else
+				st->wsc_deny_ts[i] = now;
+			slot = 4U;
+			break;
+		}
+		if (st->wsc_deny_ts[i] < oldest_ts) {
+			oldest_ts = st->wsc_deny_ts[i];
+			slot = i;
+		}
+	}
+	if (slot < 4U) {
+		memcpy(st->wsc_deny_macs[slot], src_mac, 6U);
+		st->wsc_deny_ts[slot] = now;
+	}
+	if (should_log) {
+		fprintf(stderr,
+			"zmeshd: WSC M1 rejected (wps_gate_1905=1, pairing closed) src=%02x:%02x:%02x:%02x:%02x:%02x\n",
+			src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+	}
+	if (reason_out)
+		*reason_out = "denied";
+	return false;
+}
+
 ZMESH_NOINLINE
 static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			     uint16_t mid, const struct zmesh_tlv_index *tlvs)
@@ -3061,9 +3374,15 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			      ((rid && rid->len >= 6U) ? rid->val : st->net.local_mac);
 	uint8_t *txbuf = st->tx_frag_buf;
 	size_t txlen = 0U;
+	const char *admit_reason = NULL;
 
 	if (!wsc || zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &st->wsc_sess) != ZMESH_OK)
 		return;
+
+	if (!wsc_m1_admit(st, src_mac, st->wsc_sess.enrollee_mac, &admit_reason)) {
+		zmesh_wsc_session_clear(&st->wsc_sess);
+		return;
+	}
 
 	memset(&st->rx_wnode, 0, sizeof(st->rx_wnode));
 	memcpy(st->rx_wnode.al_mac,
@@ -4128,6 +4447,9 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 							    &st->nodes[i], &uact);
 				wipe_node_cred(st, mac, st->nodes[i].mgmt_ip);
 				mark_node_unbound(st, mac);
+#ifndef ZMESH_NO_WSC
+				enrolled_remove(st, mac);
+#endif
 				if (i + 1U < st->node_count) {
 					memmove(&st->nodes[i], &st->nodes[i + 1U],
 						(st->node_count - i - 1U) * sizeof(st->nodes[0]));
@@ -4476,6 +4798,12 @@ static struct zmeshd_state *zmeshd_state_alloc(void)
 	(void)snprintf(st->bridge, sizeof(st->bridge), "br-lan");
 	(void)snprintf(st->default_user, sizeof(st->default_user), "root");
 	(void)snprintf(st->ft_block_reason, sizeof(st->ft_block_reason), "none");
+	st->wps_gate = true;
+	{
+		const char *sdir = getenv("ZMESH_STATE_DIR");
+		(void)snprintf(st->enroll_path, sizeof(st->enroll_path), "%s/enrolled",
+			       (sdir && sdir[0]) ? sdir : "/etc/zmesh");
+	}
 	memset(st->node_ft_pushed, -1, sizeof(st->node_ft_pushed));
 #ifndef ZMESHD_NO_MAIN
 	(void)snprintf(st->ft_runtime_path, sizeof(st->ft_runtime_path),
@@ -4542,6 +4870,9 @@ int main(int argc, char **argv)
 			(void)snprintf(st->conf_path, sizeof(st->conf_path), "%s", argv[++i]);
 	}
 	(void)load_json_config(st, st->conf_path);
+#ifndef ZMESH_NO_WSC
+	enrolled_load(st);
+#endif
 
 	/* Pass 2: Apply CLI arguments */
 	for (i = 1; i < argc; ++i) {
@@ -4638,6 +4969,9 @@ int main(int argc, char **argv)
 		if (g_reload) {
 			g_reload = 0;
 			(void)load_json_config(st, st->conf_path);
+#ifndef ZMESH_NO_WSC
+			enrolled_load(st);
+#endif
 		}
 
 		idx_ipc = (int)nfds;
