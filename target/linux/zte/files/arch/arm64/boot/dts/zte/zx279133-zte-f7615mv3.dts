@@ -47,19 +47,24 @@
  *  - Unadapted / pending live verification:
  *              * VoIP POTS SLIC (ssp0 rohm,dh2228fv + tdm0): no open-source
  *                driver in ZWRT; omitted cleanly.
- *              * Front-panel LEDs / buttons: recovered from the live OEM
- *                bspdriver.ko GPIO table (current_board->GpioInfo/command
- *                table, 179 entries at 0xffffffc010b9a6b8 on OEM vid=29):
+ *              * Front-panel LEDs / buttons: Power (gpio0.1), WLAN (gpio0.2),
+ *                LOS (gpio0.5, red), USB-2 (gpio0.6), USB-1 (gpio0.13),
+ *                PON (gpio1.7), and WPS (gpio1.13) LEDs (all active-low) are
+ *                live-verified by per-pin 3x sysfs blink tests on F7615MV3
+ *                (HW V3.0, vid=29, GitHub Issue #410). Additionally recovered
+ *                from the live OEM bspdriver.ko GPIO table (GpioInfo/command
+ *                table, 179 entries on OEM vid=29):
  *                  keys: KEY_RESTORE = gpio0.0, WLAN_SW = gpio1.14
  *                        (both idle-high / active-low, confirmed by reading
  *                        OEM GPIO input registers: bank0=0xf1 bit0=1,
  *                        bank1 bit14=1)
- *                  LEDs: LED_POWER = gpio0.1, LED_WLAN = gpio0.2,
- *                        LED_LOS = gpio0.5, LED_USB = gpio0.6,
- *                        LED_USB2 = gpio0.13, LED_PHONE1 = gpio0.4,
- *                        LED_PON = gpio1.7, LED_WPS_G = gpio1.13,
- *                        LED_2.5GPHY = gpio4.2, LED_LAN2..4 = gpio4.3..4.5
- *                        (all active-low, matching OEM table default levels)
+ *                  LED_PHONE1 = gpio0.4 (front-panel silk "电话")
+ *                  LED_2.5GPHY = gpio4.2, LED_LAN2..4 = gpio4.3..4.5
+ *                Candidate LAN1..LAN4 LEDs (gpio4.2..gpio4.5, active-low,
+ *                homologous with F7615UV3b & bspdriver.ko:mux_config_lanled)
+ *                remain pending visual verification; reset/WPS buttons are
+ *                declared above from the OEM table.
+ *
  *                Pin assignment is OEM-verified; individual lamp-to-silk
  *                toggle is still worth a quick visual check.
  *              * Critical GPIO / pinctrl exclusions (do NOT export/drive via
@@ -90,17 +95,29 @@
 		led-upgrade = &led_power;
 	};
 
-	/* Front-panel LEDs recovered from the live OEM bspdriver GPIO table
-	 * (vid=29 GpioInfo/command table; names are the OEM names):
-	 *   LED_2.5GPHY=gpio4.2, LED_LAN2..4=gpio4.3..4.5, LED_WLAN=gpio0.2,
-	 *   LED_PON=gpio1.7, LED_LOS=gpio0.5, LED_POWER=gpio0.1,
-	 *   LED_WPS_G=gpio1.13, LED_USB=gpio0.6, LED_USB2=gpio0.13,
-	 *   LED_PHONE1=gpio0.4 -- all active-low (OEM table default level 0 for
-	 * the power lamp, 1 for the rest). zte-pond matches led-pon/led-los by
-	 * node name; green:wps is matched by zte-meshd via *wps*.
-	 * Front-panel silk (verified from hardware photo, 12 lamps):
-	 *   电源 注册 光信号 电话 1 2 3 4 无线 WPS USB-1 USB-2
-	 * Photo also confirms the live OEM state: 电源 + 无线 + "4" lit green. */
+	/*
+	 * Front-panel LEDs:
+	 *  - POWER / WLAN / LOS / USB-1 / USB-2 / PON / WPS are live-verified
+	 *    by per-pin 3x sysfs blink tests on F7615MV3 (HW V3.0, vid=29,
+	 *    GitHub Issue #410; all active-low). usbport trigger-sources match
+	 *    the homologous F7615MV30 wiring (&usb3_port1 -> USB-1,
+	 *    &usb2_port1 -> USB-2).
+	 *  - led-phone (gpio0.4, LED_PHONE1 in the OEM bspdriver.ko GPIO table)
+	 *    is additionally kept from the OEM vid=29 GpioInfo/command table
+	 *    (LED_POWER=gpio0.1, LED_WLAN=gpio0.2, LED_LOS=gpio0.5,
+	 *    LED_USB=gpio0.6, LED_USB2=gpio0.13, LED_PHONE1=gpio0.4,
+	 *    LED_PON=gpio1.7, LED_WPS_G=gpio1.13, LED_2.5GPHY=gpio4.2,
+	 *    LED_LAN2..4=gpio4.3..4.5; all active-low).
+	 *  - zte-pond drives led-pon/led-los by matching the OF node name
+	 *    (.../led-pon, .../led-los) -- do not rename. green:wps is matched
+	 *    by zte-meshd via *wps*.
+	 *  - Candidate Ethernet socket LEDs (lan1..lan4, homologous with
+	 *    sibling F7615UV3b and OEM bspdriver.ko:mux_config_lanled on bank 4
+	 *    gpio4.2..gpio4.5, active-low; verify visually on F7615MV3) are
+	 *    auto-bound to lan1..lan4 by /etc/board.d/01_leds.
+	 *  - Note: gpio3.14/3.15 belong to &pcie0 on this Wi-Fi 6 board and must
+	 *    NOT be used for led-pon.
+	 */
 	leds {
 		compatible = "gpio-leds";
 
@@ -136,15 +153,6 @@
 			default-state = "off";
 		};
 
-		/* silk "WPS" */
-		led-wps {
-			color = <LED_COLOR_ID_GREEN>;
-			function = LED_FUNCTION_WPS;
-			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
-			default-state = "off";
-		};
-
-		/* silk "电源" */
 		led_power: led-power {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_POWER;
@@ -152,23 +160,6 @@
 			default-state = "on";
 		};
 
-		/* silk "注册" (PON registered, driven by zte-pond) */
-		led-pon {
-			color = <LED_COLOR_ID_GREEN>;
-			function = "pon";
-			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
-			default-state = "off";
-		};
-
-		/* silk "光信号" (LOS, driven by zte-pond) */
-		led-los {
-			color = <LED_COLOR_ID_RED>;
-			function = "los";
-			gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
-			default-state = "off";
-		};
-
-		/* silk "无线" */
 		led-wlan {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WLAN;
@@ -177,27 +168,46 @@
 			default-state = "off";
 		};
 
-		/* silk "USB-1" */
-		led-usb {
-			color = <LED_COLOR_ID_GREEN>;
-			function = LED_FUNCTION_USB;
-			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
-			linux,default-trigger = "usbport";
-			trigger-sources = <&usb2_port1>;
+		led-los {
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 
-		/* silk "USB-2" */
-		led-usb2 {
+		led-usb1 {
 			color = <LED_COLOR_ID_GREEN>;
-			function = "usb2";
+			function = "usb1";
 			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "usbport";
 			trigger-sources = <&usb3_port1>;
 			default-state = "off";
 		};
 
-		/* silk "电话" */
+		led-usb2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "usb2";
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>;
+			default-state = "off";
+		};
+
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wps {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* silk "电话" (OEM LED_PHONE1 = gpio0.4) */
 		led-phone {
 			color = <LED_COLOR_ID_GREEN>;
 			function = "phone";
