@@ -52,13 +52,15 @@
  *              * FTTR downstream optical port (ZX279201 mini-OLT + UX3326 BoB
  *                with bob_ux3326.bin on I2C1 p0-8/p0-9 & reset ZX279201 GPIO 6)
  *                and VoIP POTS (tdm.ko / voip_codec.ko / dsp_dev.ko).
- *              * Front-panel LEDs: all 11 active-low GPIO LEDs probed on real
- *                hardware (power=gpio1.13, wps=gpio0.5, usb=gpio0.13,
- *                wlan=gpio1.6, phone=gpio1.10, los=gpio1.11, pon=gpio1.12,
- *                lan1..4=gpio4.2..5; note some BOM batches swap the power/wlan
- *                silkscreen between gpio1.13 and gpio1.6). Because p2-0 =
- *                gpio1.13 drives a front-panel LED on all batches, &mdio1
- *                (p2-0/p2-1) MUST stay disabled on G7615V2.
+ *              * Front-panel LEDs & buttons: 11 active-low GPIO LEDs
+ *                (power=gpio1.13, wps=gpio0.5, usb=gpio0.13, wlan=gpio1.6,
+ *                phone=gpio1.10, los=gpio1.11, net=gpio1.12, lan1..4=gpio4.2..5;
+ *                note some BOM batches swap the power/wlan silkscreen between
+ *                gpio1.13 and gpio1.6), PON registration LED on PWM3 (p0-13,
+ *                inverted), and physical buttons (reset=gpio1.9, wps=gpio0.0,
+ *                rfkill=gpio1.14). Because p2-0 = gpio1.13 and p2-1 = gpio1.14
+ *                are wired to front-panel LED/button, &mdio1 (p2-0/p2-1) MUST
+ *                stay disabled on G7615V2.
  */
 /dts-v1/;
 
@@ -409,13 +411,17 @@
 };
 
 /*
- * BOSA laser TX power-down sits on gpio2.2 (p2-5, active-low). No separate
+ * BOSA laser TX power-down sits on gpio2.2 (p2-5, active-low) and the
+ * GN28L97 / GN28L96 BOSA enable / XG-PON APD boost sits on gpio2.4
+ * (OEM GPIO_BOB_EN, active-high, same as G7615AV5 and G7606V6). No separate
  * opsd-gpios pin is wired and no protocol is hardcoded here: zx279133-pon
  * tracks optical loss via SerDes RX_LOS/sync and dynamically switches across
  * XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON via zte-pond / zte-ponctl.
  */
 &pon_port {
 	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	xgpon-apd-gpios = <&gpio2 4 GPIO_ACTIVE_HIGH>;
+	zte,pri-i2c = <&pon_i2c>;
 };
 
 &spifc {
