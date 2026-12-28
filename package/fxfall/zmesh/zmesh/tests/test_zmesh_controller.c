@@ -348,6 +348,47 @@ static const struct zmesh_mod_desc g_mock_desc = {
 	.proto_ops = &g_mock_ops,
 };
 
+static void test_zte_dev_iden_ext_layout(void)
+{
+	uint8_t buf[256];
+	size_t blen = 0U;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	static const uint8_t al[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x66 };
+	static const uint8_t zte_oui[3] = { 0x00, 0x19, 0xC6 };
+	static const uint8_t zmesh_oui[3] = { 0x02, 0x5A, 0x4D };
+	struct zmesh_ext_caps_msg ext;
+	const struct zmesh_tlv_span *zv;
+	size_t zv_idx = SIZE_MAX, zx_idx = SIZE_MAX;
+	uint16_t ti;
+
+	/* Stock BE3600 Pro 0x0000/0x0008 layout: 180B ZTE value, 165B
+	 * sub-TLV 0x40, version 03 02 01, and 00:19:C6 ahead of 02:5A:4D. */
+	memset(&ext, 0, sizeof(ext));
+	assert(zmesh_1905_build_discovery(buf, sizeof(buf), &blen, 200U, al, al, &ext) == ZMESH_OK);
+	assert(zmesh_1905_append_zte_dev_iden_ext(buf, sizeof(buf), &blen, al, "TestModel", "8000") == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+	for (ti = 0U; ti < tlvs.count; ++ti) {
+		const struct zmesh_tlv_span *sp = &tlvs.items[ti];
+
+		if (sp->type == ZMESH_TLV_VENDOR_SPECIFIC && sp->len >= 3U) {
+			if (memcmp(sp->val, zte_oui, 3U) == 0)
+				zv_idx = ti;
+			else if (memcmp(sp->val, zmesh_oui, 3U) == 0)
+				zx_idx = ti;
+		}
+	}
+	assert(zv_idx != SIZE_MAX && zx_idx != SIZE_MAX && zv_idx < zx_idx);
+	zv = zmesh_tlv_find_vendor(&tlvs, zte_oui);
+	assert(zv != NULL && zv->len == 180U);
+	assert(zv->val[3] == 0x02U && zv->val[4] == 0x00U && zv->val[5] == 0x09U);
+	assert(zv->val[6] == 0x40U && zv->val[7] == 0x00U && zv->val[8] == 0xA5U);
+	assert(memcmp(zv->val + 9U, "ZWRT102233445566", 16U) == 0);
+	assert(zv->val[174] == 0x41U && zv->val[175] == 0x00U && zv->val[176] == 0x03U);
+	assert(zv->val[177] == 0x03U && zv->val[178] == 0x02U && zv->val[179] == 0x01U);
+	printf("[PASS] ZTE DevIdenExt stock layout (180B/165B, 03 02 01) and ordering\n");
+}
+
 static void test_stateful_dispatch_and_1905_tlvs(void)
 {
 	struct zmeshd_ir_ctx ctx;
@@ -410,9 +451,63 @@ static void test_stateful_dispatch_and_1905_tlvs(void)
 		assert(nd.radio_count == 1U);
 		assert(nd.radios[0].present);
 		assert(nd.radios[0].band == 1U);
-		assert(nd.radios[0].bw_mhz == 80U);
-		assert(strcmp(nd.radios[0].htmode, "HE80") == 0);
+		/* 0x85 is what the radio can do, not what it does */
+		assert(nd.radios[0].bw_mhz == 0U && nd.radios[0].txpower == 0);
+		assert(!nd.radios[0].htmode[0]);
 		assert(strcmp(nd.radios[0].ssid, "ZMesh") == 0);
+	}
+
+	/* 0x8F and 0x94: the generation from 0x03 stays, 0x94 goes by BSSID */
+	{
+		const uint8_t t83[] = {
+			1U, 0x02, 0x10, 0x20, 0x30, 0x40, 0x51,
+			1U, 0x02, 0x10, 0x20, 0x30, 0x40, 0x52,
+			5U, 'Z', 'M', 'e', 's', 'h'
+		};
+		const uint8_t t03[] = {
+			0x02, 0x10, 0x20, 0x30, 0x40, 0x50, 1U,
+			0x02, 0x10, 0x20, 0x30, 0x40, 0x52, 0x01, 0x09, 10U,
+			0x02, 0x10, 0x20, 0x30, 0x40, 0x52, 0x00, 3U, 36U, 0U
+		};
+		const uint8_t t8f[] = {
+			0x02, 0x10, 0x20, 0x30, 0x40, 0x51, 1U, 128U, 36U, 20U
+		};
+		uint8_t t94[] = {
+			0x02, 0x10, 0x20, 0x30, 0x40, 0x52, 255U, 0U, 7U
+		};
+		memset(&nd, 0, sizeof(nd));
+		zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_RESPONSE, 9U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_DEVICE_INFO, t03, sizeof(t03)) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_OPER_BSS, t83, sizeof(t83)) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&w, 0x8FU, t8f, sizeof(t8f)) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_METRICS, t94, sizeof(t94)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(buf, blen, &hdr, &tlvs) == ZMESH_OK);
+		zmesh_1905_extract_topo_tlvs(&tlvs, &nd);
+		assert(nd.radio_count == 1U && nd.radios[0].channel == 36U);
+		assert(strcmp(nd.radios[0].htmode, "EHT80") == 0 && nd.radios[0].txpower == 20);
+		assert(nd.radios[0].chan_util_pct == 100U && nd.radios[0].sta_count == 7U);
+		/* Direct values, also 0; no radio is made up for an unknown BSSID */
+		t94[6] = 0U;
+		t94[8] = 0U;
+		assert(zmesh_1905_apply_ap_metrics(t94, sizeof(t94), &nd));
+		assert(nd.radios[0].chan_util_pct == 0U && nd.radios[0].sta_count == 0U);
+		t94[5] = 0x99U;
+		assert(!zmesh_1905_apply_ap_metrics(t94, sizeof(t94), &nd) && nd.radio_count == 1U);
+	}
+
+	/* 0xC8 is kbit/s, also below 20 Mbit/s */
+	{
+		const uint8_t tc8[29] = {
+			0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 1U,
+			0x02, 0x10, 0x20, 0x30, 0x40, 0x52,
+			0x00, 0x00, 0x17, 0x70, 0x00, 0x04, 0x93, 0xE0
+		};
+		uint16_t dl = 0U, ul = 0U;
+
+		assert(zmesh_1905_parse_ext_sta_link_metrics(tc8, sizeof(tc8), NULL, NULL, &dl, &ul));
+		assert(dl == 6U && ul == 300U);
 	}
 
 	/* Verify 0x96 Associated STA Link Metrics parsing */
@@ -1007,6 +1102,7 @@ int main(int argc, char **argv)
 	const char *mod_dir = (argc > 1) ? argv[1] : "/tmp/zmesh-controller-build/modules";
 	const char *prof_dir = (argc > 2) ? argv[2] : "src/profiles";
 
+	test_zte_dev_iden_ext_layout();
 	test_stage_z2_foundation();
 	test_wsc_m1_m2_roundtrip();
 	test_zmesh_ext_hmac_and_udp();
