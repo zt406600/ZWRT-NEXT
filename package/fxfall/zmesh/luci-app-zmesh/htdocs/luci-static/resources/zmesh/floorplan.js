@@ -225,12 +225,30 @@ function scheduleFlush() {
 	Promise.resolve().then(flushPersist);
 }
 
+/* Only these non-credential UI keys may enter localStorage or be synced to
+ * /etc/zmesh/topology_ui.json. Mirrors the rpcd save_topology_store whitelist. */
+var ALLOWED_STORE_KEYS = {
+	'zmesh.topo.layout.v1': true,
+	'zmesh.topo.style.v1': true,
+	'zmesh.topo.pos.v1.modern': true,
+	'zmesh.topo.pos.v1.classic': true,
+	'zmesh.fp.plan.v1': true,
+	'zmesh.fp.pos.v2': true,
+	'zmesh.fp.edit.v1': true,
+	'zmesh.fp.custom.v1': true,
+	'zmesh.fp.expanded.v1': true,
+	'zmesh.fp.groups.v1': true,
+	'zmesh.fp.coverage.v1': true
+};
+
 function storeGet(key) {
 	return Object.prototype.hasOwnProperty.call(MEM_STORE, key) ? MEM_STORE[key] : null;
 }
 
 function storeSet(key, val) {
-	var s = String(val == null ? '' : val);
+	if (!ALLOWED_STORE_KEYS[key] || typeof val !== 'string')
+		return false;
+	var s = String(val);
 	MEM_STORE[key] = s;
 	delete PENDING_DEL[key];
 	PENDING_SET[key] = s;
@@ -239,6 +257,8 @@ function storeSet(key, val) {
 }
 
 function storeRemove(key) {
+	if (!ALLOWED_STORE_KEYS[key])
+		return;
 	delete MEM_STORE[key];
 	delete PENDING_SET[key];
 	PENDING_DEL[key] = true;
@@ -575,10 +595,17 @@ function normalizeRoom(r, idx) {
 	var canon = (r && r.nameNum && (r.name === 'New Room' || r.name === 'Room')) ?
 		{ name: r.name, nameNum: String(r.nameNum), explicit: false } :
 		canonicalRoomName(r && r.name);
-	out.id = String((r && r.id) || ('room-' + idx + '-' + Date.now()));
-	out.name = canon.name.replace(/[\u0000-\u001f]/g, '').slice(0, 40);
-	out.nameNum = canon.nameNum || '';
-	out.kind = String((r && r.kind) || 'room');
+	var cleanText = function(v, max) {
+		return String(v == null ? '' : v)
+			.replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+			.trim()
+			.slice(0, max);
+	};
+	var rid = cleanText(r && r.id, 48);
+	out.id = /^[A-Za-z0-9_.:-]+$/.test(rid) ? rid : ('room-' + idx + '-' + Date.now());
+	out.name = cleanText(canon.name, 40);
+	out.nameNum = cleanText(canon.nameNum, 16);
+	out.kind = cleanText((r && r.kind) || 'room', 24).replace(/[^A-Za-z0-9_.:-]/g, '') || 'room';
 	out.mw = clampNum(isFinite(mw) ? mw : 3, ROOM_MIN_M, ROOM_MAX_M);
 	out.mh = clampNum(isFinite(mh) ? mh : 2.8, ROOM_MIN_M, ROOM_MAX_M);
 	out.mx = isFinite(mx) ? mx : 0;
@@ -1199,20 +1226,46 @@ function clamp01(v) {
 
 /* ---- SVG rendering ---------------------------------------------------- */
 
-function svgNode(tag, attrs, children) {
-	var el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+var SAFE_SVG_TAG = /^[a-zA-Z][a-zA-Z0-9:_-]*$/;
+var SAFE_SVG_ATTR = /^[a-zA-Z][a-zA-Z0-9:_-]*$/;
+var SAFE_SVG_HREF = /^(?:\/(?:[^/\\"'<>\s\x00-\x1f][^\\"'<>\s\x00-\x1f]*)?|data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+)$/i;
+
+function safeSvgHref(v) {
+	return SAFE_SVG_HREF.test(String(v == null ? '' : v)) ? String(v) : '';
+}
+
+/* Shared SVG constructor: whitelists tag/attribute names, rejects on* event
+ * handlers and restricts href/xlink:href to same-origin paths or raster image
+ * data URLs (PNG/JPEG/WebP/GIF; never SVG/script). */
+function safeSvgNode(tag, attrs, children, doc) {
+	if (!SAFE_SVG_TAG.test(String(tag || '')))
+		return null;
+	doc = doc || ((typeof document !== 'undefined' && document) ? document :
+		((typeof globalThis !== 'undefined' && globalThis.document) ||
+		 (typeof window !== 'undefined' && window.document)));
+	if (!doc || typeof doc.createElementNS !== 'function')
+		return null;
+	var el = doc.createElementNS('http://www.w3.org/2000/svg', String(tag));
 	Object.keys(attrs || {}).forEach(function(k) {
-		if (attrs[k] !== null && attrs[k] !== undefined)
-			el.setAttribute(k, String(attrs[k]));
+		if (attrs[k] === null || attrs[k] === undefined)
+			return;
+		if (!SAFE_SVG_ATTR.test(k) || /^on/i.test(k))
+			return;
+		var s = String(attrs[k]);
+		if ((k === 'href' || k === 'xlink:href') && !safeSvgHref(s))
+			return;
+		el.setAttribute(k, s);
 	});
 	(children || []).forEach(function(c) {
 		if (typeof c === 'string')
-			el.appendChild(document.createTextNode(c));
+			el.appendChild(doc.createTextNode(c));
 		else if (c)
 			el.appendChild(c);
 	});
 	return el;
 }
+
+var svgNode = safeSvgNode;
 
 function touchOuter(tpl, rm, side) {
 	return (tpl.outer || []).some(function(o) {
@@ -1252,6 +1305,43 @@ function sideShared(rooms, rm, side) {
 		}
 	}
 	return false;
+}
+
+/* Assign one of six original pastel tones so rooms sharing a wall never
+ * receive the same fill.  Purely procedural colouring of our own schematic
+ * rectangles; no external floor plan image or tracing data is used. */
+function roomsShareWall(a, b) {
+	var eps = 2;
+	var horiz = (Math.abs((a.y + a.h) - b.y) < eps || Math.abs(a.y - (b.y + b.h)) < eps) &&
+		(Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 8);
+	var vert = (Math.abs((a.x + a.w) - b.x) < eps || Math.abs(a.x - (b.x + b.w)) < eps) &&
+		(Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 8);
+	return horiz || vert;
+}
+
+function assignRoomTones(rooms) {
+	var list = Array.isArray(rooms) ? rooms : [];
+	var tones = [];
+	list.forEach(function(rm, i) {
+		var use = {};
+		list.forEach(function(o, j) {
+			if (j !== i && roomsShareWall(rm, o))
+				use[tones[j]] = (use[tones[j]] || 0) + 1;
+		});
+		var pick = i % 6, best = 7;
+		for (var k = 0; k < 6; k++) {
+			var cand = (pick + k) % 6;
+			var cost = use[cand] || 0;
+			if (cost < best) {
+				best = cost;
+				pick = cand;
+			}
+			if (cost === 0)
+				break;
+		}
+		tones.push(pick);
+	});
+	return tones;
 }
 
 function addRoomFurniture(rm, out) {
@@ -1446,9 +1536,10 @@ function buildTemplateArtwork(tpl) {
 			out.push(svgNode('rect', { 'class': 'zmesh-fp-floor', x: o.x, y: o.y, width: o.w, height: o.h, rx: 12 }));
 		});
 	}
+	var tones = assignRoomTones(tpl.rooms);
 	tpl.rooms.forEach(function(rm, i) {
 		out.push(svgNode('rect', {
-			'class': 'zmesh-fp-roomfill zmesh-fp-tone' + (i % 4),
+			'class': 'zmesh-fp-roomfill zmesh-fp-tone' + tones[i],
 			x: rm.x, y: rm.y, width: rm.w, height: rm.h, rx: 4,
 			'data-room-id': rm.id
 		}));
@@ -1556,9 +1647,10 @@ function buildCustomArtwork(plan) {
 		svgNode('rect', { 'class': 'zmesh-fp-outline', x: 8, y: 8, width: W - 16, height: H - 16, rx: 14 })
 	];
 	if (Array.isArray(plan.rooms) && plan.rooms.length) {
+		var tones = assignRoomTones(plan.rooms);
 		plan.rooms.forEach(function(rm, idx) {
 			out.push(svgNode('rect', {
-				'class': 'zmesh-fp-roomfill zmesh-fp-overlay-room zmesh-fp-tone' + (idx % 4),
+				'class': 'zmesh-fp-roomfill zmesh-fp-overlay-room zmesh-fp-tone' + tones[idx],
 				'data-room-id': rm.id,
 				x: rm.x, y: rm.y, width: rm.w, height: rm.h, rx: 8
 			}, [ svgNode('title', {}, [ roomDisplayName(rm) ]) ]));
@@ -1656,33 +1748,63 @@ function attachEditorRoomDrag(svg, opts) {
 	var hits = svg.querySelectorAll('.zmesh-fp-editor-hit');
 	if (!hits || !hits.length)
 		return;
+	/* The stage stays mounted while the preview SVG is rebuilt on each move.
+	 * Capturing the pointer here keeps touch pointers alive across rebuilds
+	 * instead of losing implicit capture on the removed hit rect. */
+	var stage = svg.parentElement || svg;
 	var active = null;
+	var rafId = 0;
+
+	function liveSvg() {
+		return stage.querySelector && stage.querySelector('svg') || svg;
+	}
 	function screenScale() {
-		var vb = String(svg.getAttribute('viewBox') || '0 0 1000 680').trim().split(/\s+/);
+		var el = liveSvg();
+		var vb = String(el.getAttribute('viewBox') || '0 0 1000 680').trim().split(/\s+/);
 		var vw = Number(vb[2]) > 0 ? Number(vb[2]) : 1000;
-		var rect = svg.getBoundingClientRect();
+		var rect = el.getBoundingClientRect();
 		return rect.width > 0 ? (rect.width / vw) : 1;
 	}
-	function onMove(ev) {
-		if (!active)
+	function flushMove() {
+		rafId = 0;
+		if (!active || !active.pending)
 			return;
-		var dx = (ev.clientX - active.clientX) / active.scale;
-		var dy = (ev.clientY - active.clientY) / active.scale;
+		var p = active.pending;
+		active.pending = null;
+		var dx = (p.clientX - active.clientX) / active.scale;
+		var dy = (p.clientY - active.clientY) / active.scale;
 		if (!active.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3)
 			return;
 		active.moved = true;
 		opts.onMove(active.rid, dx, dy);
+	}
+	function onMove(ev) {
+		if (!active || (active.pointerId != null && ev.pointerId !== active.pointerId))
+			return;
+		active.pending = { clientX: ev.clientX, clientY: ev.clientY };
+		if (!rafId)
+			rafId = window.requestAnimationFrame(flushMove);
 		if (ev.cancelable)
 			ev.preventDefault();
 	}
-	function onUp() {
-		if (!active)
+	function onUp(ev) {
+		if (!active || (ev && ev.pointerId != null && ev.pointerId !== active.pointerId))
 			return;
+		if (rafId) {
+			window.cancelAnimationFrame(rafId);
+			rafId = 0;
+		}
+		flushMove();
 		var cur = active;
 		active = null;
+		stage.classList.remove('is-room-dragging');
+		if (cur.pointerId != null) {
+			try { stage.releasePointerCapture(cur.pointerId); } catch (e) {}
+		}
 		window.removeEventListener('pointermove', onMove);
 		window.removeEventListener('pointerup', onUp);
 		window.removeEventListener('pointercancel', onUp);
+		stage.removeEventListener('lostpointercapture', onUp);
 		if (typeof opts.onEnd === 'function')
 			opts.onEnd(cur.rid, cur.moved);
 	}
@@ -1701,14 +1823,22 @@ function attachEditorRoomDrag(svg, opts) {
 				clientX: ev.clientX,
 				clientY: ev.clientY,
 				scale: sc,
+				pointerId: ev.pointerId != null ? ev.pointerId : null,
+				pending: null,
 				moved: false
 			};
+			stage.classList.add('is-room-dragging');
+			if (active.pointerId != null) {
+				try { stage.setPointerCapture(active.pointerId); } catch (e) {}
+			}
 			window.addEventListener('pointermove', onMove, { passive: false });
 			window.addEventListener('pointerup', onUp);
 			window.addEventListener('pointercancel', onUp);
+			stage.addEventListener('lostpointercapture', onUp);
 			if (ev.cancelable)
 				ev.preventDefault();
 		});
+		hit.addEventListener('dragstart', function(ev) { ev.preventDefault(); });
 	});
 }
 
@@ -1764,9 +1894,135 @@ function buildEditorPreviewSvg(rooms, planId, opts) {
 	return svg;
 }
 
+/* ---- Export / import of locally saved floor plan configuration -------- */
+/* The coverage toggle key is owned by zmesh.coverage; keep this literal in
+ * sync so a backup restores the full visual state of the floor plan. */
+var COVERAGE_KEY = 'zmesh.fp.coverage.v1';
+var EXPORT_FORMAT = 'zmesh-floorplan';
+var EXPORT_VERSION = 1;
+
+function exportState() {
+	var rawCustom = storeGet(CUSTOM_KEY);
+	var custom = null;
+	if (rawCustom) {
+		try {
+			var co = JSON.parse(rawCustom);
+			var du = sanitizeDataUrl(co && co.dataUrl);
+			if (du) {
+				var asp = Number(co.aspect);
+				custom = {
+					dataUrl: du,
+					name: String(co.name || '').slice(0, 80),
+					aspect: isFinite(asp) && asp > 0 ? clampNum(asp, 0.3, 2.0) : (720 / 1000)
+				};
+			}
+		} catch (e) {}
+	}
+	return {
+		format: EXPORT_FORMAT,
+		version: EXPORT_VERSION,
+		exportedAt: new Date().toISOString(),
+		layoutMode: getLayoutMode() === 'topology' ? 'topology' : 'floorplan',
+		planId: getPlanId(),
+		coverage: storeGet(COVERAGE_KEY) === '1',
+		custom: custom,
+		positions: loadAllPositions(),
+		edits: loadEdits()
+	};
+}
+
+function sanitizeExportedEdits(obj) {
+	var out = {};
+	if (!obj || typeof obj !== 'object' || Array.isArray(obj))
+		return out;
+	Object.keys(obj).slice(0, 40).forEach(function(pid) {
+		if (!/^[A-Za-z0-9_-]{1,64}$/.test(pid))
+			return;
+		var entry = obj[pid];
+		if (!entry || !Array.isArray(entry.rooms) || entry.rooms.length > 60)
+			return;
+		var rooms = entry.rooms.map(function(r, idx) { return normalizeRoom(r, idx); });
+		if (rooms.length)
+			out[pid] = { rooms: rooms };
+	});
+	return out;
+}
+
+function sanitizeExportedPositions(obj) {
+	var out = {};
+	if (!obj || typeof obj !== 'object' || Array.isArray(obj))
+		return out;
+	Object.keys(obj).slice(0, 40).forEach(function(pid) {
+		if (!/^[A-Za-z0-9_-]{1,64}$/.test(pid))
+			return;
+		var clean = sanitizePositionMap(obj[pid]);
+		if (Object.keys(clean).length)
+			out[pid] = clean;
+	});
+	return out;
+}
+
+function importState(obj) {
+	if (!obj || typeof obj !== 'object' || obj.format !== EXPORT_FORMAT || +obj.version !== EXPORT_VERSION)
+		throw new Error(_('Unsupported floor plan configuration file.'));
+	var custom = null;
+	if (obj.custom != null) {
+		if (typeof obj.custom !== 'object' || Array.isArray(obj.custom))
+			throw new Error(_('Invalid custom floor plan image in the configuration file.'));
+		var du = sanitizeDataUrl(obj.custom.dataUrl);
+		if (!du || du.length > MAX_CUSTOM_DATA_LEN)
+			throw new Error(_('Invalid custom floor plan image in the configuration file.'));
+		var asp = Number(obj.custom.aspect);
+		custom = {
+			dataUrl: du,
+			name: String(obj.custom.name || '').replace(/[\u0000-\u001f]/g, '').slice(0, 80),
+			aspect: isFinite(asp) && asp > 0 ? clampNum(asp, 0.3, 2.0) : (720 / 1000)
+		};
+	}
+	var validPlans = TEMPLATES.map(function(t) { return t.id; });
+	if (custom)
+		validPlans.push('custom');
+	var planId = validPlans.indexOf(String(obj.planId)) >= 0 ? String(obj.planId) : DEFAULT_TEMPLATE_ID;
+	var positions = sanitizeExportedPositions(obj.positions);
+	var edits = sanitizeExportedEdits(obj.edits);
+	var layoutMode = (obj.layoutMode === 'topology') ? 'topology' : 'floorplan';
+	var coverage = obj.coverage === true;
+	/* Keep imported payloads within the router-side topology_ui.json ceilings
+	 * (650000 chars for custom image, 60000 per metadata key, 700000 total),
+	 * matching saveCustomPlan() and rpcd/ucode/luci.zmesh. */
+	var customPayload = custom ? JSON.stringify(custom) : '';
+	var posPayload = JSON.stringify(positions);
+	var editPayload = JSON.stringify(edits);
+	if (customPayload.length > 650000 || posPayload.length > 60000 || editPayload.length > 60000 ||
+	    (customPayload.length + posPayload.length + editPayload.length) > 690000)
+		throw new Error(_('Could not save the floor plan: image is too large for router storage. Try a smaller image.'));
+	/* Validate everything before writing so a malformed file never wipes state. */
+	if (custom && !storeSet(CUSTOM_KEY, customPayload))
+		throw new Error(_('Could not save the imported floor plan: browser storage is full.'));
+	if (!custom)
+		storeRemove(CUSTOM_KEY);
+	if (!storeSet(POS_KEY, posPayload) ||
+	    !storeSet(EDIT_KEY, editPayload) ||
+	    !storeSet(PLAN_KEY, planId) ||
+	    !storeSet(MODE_KEY, layoutMode))
+		throw new Error(_('Could not save the imported floor plan: browser storage is full.'));
+	return {
+		planId: planId,
+		layoutMode: layoutMode,
+		coverage: coverage,
+		hasCustom: !!custom,
+		rooms: (edits[planId] && edits[planId].rooms) ? edits[planId].rooms.length : 0
+	};
+}
+
 return baseclass.extend({
+	exportState: exportState,
+	importState: importState,
 	listTemplates: listTemplates,
 	getTemplate: getTemplate,
+	safeSvgNode: safeSvgNode,
+	safeSvgHref: safeSvgHref,
+	normalizeRoom: normalizeRoom,
 	getLayoutMode: getLayoutMode,
 	setLayoutMode: setLayoutMode,
 	getPlanId: getPlanId,
